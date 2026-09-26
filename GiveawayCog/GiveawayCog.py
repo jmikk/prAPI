@@ -5,19 +5,33 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 import random
 from discord.ext import tasks
-import random
 import asyncio
+
 
 class GiveawayCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=9006)
-        self.config.register_guild(giveaway_channel=None, log_channel=None,scheduled_giveaways=[],nationname=None, password=None,hostrole=None)
+        self.config.register_guild(
+            giveaway_channel=None,
+            log_channel=None,
+            scheduled_giveaways=[],
+            nationname=None,
+            password=None,
+            giveaway_host_role=None,  # renamed from "hostrole" to match usage everywhere
+        )
         self.config.register_user(wins=[])
         self.config.register_global(claimed_cards=[], active_giveaways=[])
         self.session = aiohttp.ClientSession()
         self.giveaway_tasks = {}
-        #self.scheduler.start()
+        # self.scheduler.start()
+
+    def cog_unload(self):
+        # Close the shared aiohttp session and cancel any running giveaway timers
+        # to avoid leaking resources when the cog is reloaded/unloaded.
+        self.bot.loop.create_task(self.session.close())
+        for task in self.giveaway_tasks.values():
+            task.cancel()
 
     async def log_error(self, ctx, error):
         log_channel_id = await self.config.guild(ctx.guild).log_channel()
@@ -42,12 +56,18 @@ class GiveawayCog(commands.Cog):
             })
             await self.config.user(winner).wins.set(user_claims)
             prefix = await self.bot.get_prefix(message)
-            prefix[0] if isinstance(prefix, list) else prefix
-            await message.reply(f"Giveaway ended! Congratulations {winner.mention}, you won the card giveaway! Use `{prefix[0]}claimcards <destination>` to tell Gob where to send your card.")
+            prefix = prefix[0] if isinstance(prefix, list) else prefix
+            await message.reply(
+                f"Giveaway ended! Congratulations {winner.mention}, you won the card giveaway! "
+                f"Use `{prefix}claimcards <destination>` to tell Gob where to send your card."
+            )
         else:
             await message.reply("Giveaway ended! No entrants.")
 
-    @commands.command() 
+        # Giveaway is resolved either way — drop the completed task reference.
+        self.giveaway_tasks.pop(message.id, None)
+
+    @commands.command()
     async def showgiveaways(self, ctx):
         """Show global claimed cards and active giveaways"""
         claimed = await self.config.claimed_cards()
@@ -57,7 +77,7 @@ class GiveawayCog(commands.Cog):
         embed.add_field(name="Active Giveaways", value=str(giveaways) or "None", inline=False)
         await ctx.send(embed=embed)
 
-    async def get_all_locked_cards(self, guild: discord.guild = None) -> set:
+    async def get_all_locked_cards(self, guild: discord.Guild = None) -> set:
         """
         Returns a set of all card keys ('cardid_season') that are currently
         either claimed or involved in an active giveaway.
@@ -65,7 +85,7 @@ class GiveawayCog(commands.Cog):
         """
         claimed = await self.config.claimed_cards()
         active = await self.config.active_giveaways()
-        
+
         # Combine both lists into a set to ensure uniqueness and fast lookup
         locked_cards = set(claimed).union(set(active))
         return locked_cards
@@ -75,22 +95,22 @@ class GiveawayCog(commands.Cog):
         """Show wins for all users, skipping anyone with no wins"""
         all_data = await self.config.all_users()
         embed = discord.Embed(title="All Users' Wins")
-    
+
         count = 0  # Count how many valid users we found
-    
+
         for user_id, data in all_data.items():
-            wins = data.get("wins", 0)
-            if not wins:  # Skip if wins is None, 0, or empty
+            wins = data.get("wins", [])
+            if not wins:  # Skip if wins is None, empty list, etc.
                 continue
-    
+
             user = ctx.guild.get_member(user_id)
             name = user.display_name if user else f"User ID: {user_id}"
             embed.add_field(name=name, value=str(wins), inline=False)
             count += 1
-    
+
         if count == 0:
             embed.description = "No users with wins found."
-    
+
         await ctx.send(embed=embed)
 
     async def send_gift_card(self, ctx, card_id, season, destination):
@@ -98,13 +118,13 @@ class GiveawayCog(commands.Cog):
         useragent = "Vibonia running Giveaways"
         password = await self.config.guild(ctx.guild).password()
         nationname = await self.config.guild(ctx.guild).nationname()
-        
+
         if not password or not nationname:
             return False, "Nation name or password not set."
 
         # Prepare
         prepare_data = {
-            "nation": nationname, "c": "giftcard", "cardid": card_id, 
+            "nation": nationname, "c": "giftcard", "cardid": card_id,
             "season": season, "to": destination, "mode": "prepare"
         }
         prepare_headers = {"User-Agent": useragent, "X-Password": password}
@@ -119,7 +139,7 @@ class GiveawayCog(commands.Cog):
 
         # Execute
         execute_data = {
-            "nation": nationname, "c": "giftcard", "cardid": card_id, 
+            "nation": nationname, "c": "giftcard", "cardid": card_id,
             "season": season, "to": destination, "mode": "execute", "token": token
         }
         execute_headers = {"User-Agent": useragent, "X-Pin": x_pin}
@@ -129,30 +149,32 @@ class GiveawayCog(commands.Cog):
                 return True, f"Successfully sent card {card_id} (S{season}) to {destination}."
             return False, f"Execution failed: {await resp.text()}"
 
-
-
     @commands.command()
     async def claimcards(self, ctx, *, destination: str):
         user_claims = await self.config.user(ctx.author).wins()
         if not user_claims:
             return await ctx.send("You have no unclaimed giveaways.")
-            return
+
         claim = user_claims[0]
-        id = claim["cardid"]
+        card_id = claim["cardid"]
         season = claim["season"]
-        success, message = await self.send_gift_card(ctx, claim["cardid"], claim["season"], destination)
-        if success:
-            await ctx.send(f"✅ {message}")
-        else:
-            await ctx.send(f"❌ Error sending {claim['cardid']}: {message}")
-            return
-        await self.config.user(ctx.author).wins.set(user_claims.pop())
+        success, message = await self.send_gift_card(ctx, card_id, season, destination)
+        if not success:
+            return await ctx.send(f"❌ Error sending {card_id}: {message}")
+
+        await ctx.send(f"✅ {message}")
+
+        # Remove the specific claim we just sent (not an arbitrary popped item)
+        # and save the remaining list, not a single dict.
+        user_claims.remove(claim)
+        await self.config.user(ctx.author).wins.set(user_claims)
         await ctx.send(f"You have {len(user_claims)} cards left to claim.")
-        card_key = f"{id}_{season}"
-        active = await self.config.global.active_giveaways()
+
+        card_key = f"{card_id}_{season}"
+        active = await self.config.active_giveaways()
         if card_key in active:
             active.remove(card_key)
-            await self.config.global.active_giveaways.set(active)
+            await self.config.active_giveaways.set(active)
 
     @commands.is_owner()
     @commands.command()
@@ -167,7 +189,6 @@ class GiveawayCog(commands.Cog):
         await self.config.guild(ctx.guild).giveaway_host_role.set(role.id)
         await ctx.send(f"Giveaway Host role set to {role.mention}.")
 
-    
     @commands.is_owner()
     @commands.command()
     async def setpassword(self, ctx, guild_id: int, *, password: str):
@@ -175,10 +196,9 @@ class GiveawayCog(commands.Cog):
         if guild is None:
             await ctx.send("Guild not found.")
             return
-    
+
         await self.config.guild(guild).password.set(password)
         await ctx.send(f"Password has been set for **{guild.name}**.")
-
 
     def parse_token(self, text):
         try:
@@ -193,7 +213,7 @@ class GiveawayCog(commands.Cog):
         """Set the channel where giveaways will be posted."""
         if not channel:
             channel = ctx.channel  # Default to the channel the command was run in
-    
+
         await self.config.guild(ctx.guild).giveaway_channel.set(channel.id)
         await ctx.send(f"Giveaway channel set to {channel.mention}.")
 
@@ -201,51 +221,49 @@ class GiveawayCog(commands.Cog):
     async def startgiveaway2(self, ctx, length_in_days: int, card_link: str, role: discord.Role = None):
         """Start a giveaway for a specific card and role."""
         try:
-
             host_role_id = await self.config.guild(ctx.guild).giveaway_host_role()
 
-            # ✅ if a host role is set, require it
+            # if a host role is set, require it
             if not host_role_id:
-                return await ctx.send("Please Set a giveaway host role with setgiveawayhostrole")
-            if host_role_id:
-                if host_role_id not in [r.id for r in ctx.author.roles]:
-                    host_role = ctx.guild.get_role(host_role_id)
-                    mention = host_role.mention if host_role else "the Giveaway Host role"
-                    return await ctx.send(f"You do not have permission to start giveaways. Required: {mention}")
+                return await ctx.send("Please set a giveaway host role with setgiveawayhostrole")
+            if host_role_id not in [r.id for r in ctx.author.roles]:
+                host_role = ctx.guild.get_role(host_role_id)
+                mention = host_role.mention if host_role else "the Giveaway Host role"
+                return await ctx.send(f"You do not have permission to start giveaways. Required: {mention}")
 
             channel_id = await self.config.guild(ctx.guild).giveaway_channel()
             if not channel_id:
-                return await ctx.send("Giveaway channel not set. Use `setgiveawaychannel` first.")
-    
+                return await ctx.send("Giveaway channel not set. Use `setgiveawaychannel2` first.")
+
             card_id, season = self.parse_card_link(card_link)
             if not card_id or not season:
                 return await ctx.send("Invalid card link format.")
-    
+
             card_data = await self.fetch_card_info(card_id, season)
             if not card_data:
                 return await ctx.send("Failed to fetch card info from NationStates API.")
-    
+
             end_time = datetime.utcnow() - timedelta(hours=5) + timedelta(days=length_in_days)
             channel = ctx.guild.get_channel(channel_id)
             role_id = role.id if role else None
-    
+
             view = GiveawayButtonView(role_id, card_data, card_link, role, end_time)
             message = await channel.send(embed=view.create_embed(), view=view)
             view.message = message
-    
+
             task = self.bot.loop.create_task(self.end_giveaway(message, view, end_time))
             self.giveaway_tasks[message.id] = task
-    
+
             await ctx.send(f"Giveaway started in {channel.mention} and will end <t:{int(end_time.timestamp())}:R>.")
             card_key = f"{card_id}_{season}"
-            
-            active = await self.config.global.active_giveaways()
+
+            active = await self.config.active_giveaways()
             active.append(card_key)
-            await self.config.global.active_giveaways.set(active)
-        
+            await self.config.active_giveaways.set(active)
+
         except Exception as e:
             await self.log_error(ctx, str(e))
-    
+
     def parse_card_link(self, link):
         try:
             parts = link.split("card=")[1].split("/")
@@ -254,27 +272,27 @@ class GiveawayCog(commands.Cog):
             return card_id, season
         except (IndexError, ValueError):
             return None, None
-    
+
     async def fetch_card_info(self, card_id, season):
         url = f"https://www.nationstates.net/cgi-bin/api.cgi?q=card+info;cardid={card_id};season={season}"
         headers = {"User-Agent": "9007"}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers) as response:
-                if response.status != 200:
-                    return None
-                data = await response.text()
-                root = ET.fromstring(data)
-                return {
-                    "cardid": root.findtext("CARDID"),
-                    "name": root.findtext("NAME"),
-                    "season": root.findtext("SEASON"),
-                    "category": root.findtext("CATEGORY"),
-                    "flag": root.findtext("FLAG"),
-                    "market_value": root.findtext("MARKET_VALUE")
-                }
-                
+        # Reuse the cog's shared session instead of opening a new one per call.
+        async with self.session.get(url, headers=headers) as response:
+            if response.status != 200:
+                return None
+            data = await response.text()
+            root = ET.fromstring(data)
+            return {
+                "cardid": root.findtext("CARDID"),
+                "name": root.findtext("NAME"),
+                "season": root.findtext("SEASON"),
+                "category": root.findtext("CATEGORY"),
+                "flag": root.findtext("FLAG"),
+                "market_value": root.findtext("MARKET_VALUE")
+            }
+
     @commands.command()
-    @commands.has_role(1430606048682704896)   
+    @commands.has_role(1430606048682704896)
     async def cancel_giveaway(self, ctx, cardid: int, season: int):
         """Cancel an active giveaway for a specific card ID and season."""
         card_key = f"{cardid}_{season}"
@@ -289,15 +307,15 @@ class GiveawayCog(commands.Cog):
     @commands.command()
     async def rng(self, ctx, min_num: int = 1, max_num: int = 100):
         """Generate a fun and flashy random number between two values (default: 1–100)."""
-        
+
         if min_num >= max_num:
             return await ctx.send("⚠️ Make sure your minimum is less than your maximum!")
 
         number = random.randint(min_num, max_num)
-        
+
         # Emojis to make it flashy
         spin_emojis = ["🎲", "🎰", "🔮", "🎯", "✨", "🎉", "🎇"]
-        
+
         embed = discord.Embed(
             title="🎲 Random Number Generator 🎲",
             description=f"Rolling a number between **{min_num}** and **{max_num}**...",
@@ -329,23 +347,22 @@ class GiveawayCog(commands.Cog):
         """
         # 1. Check for the configured host role
         host_role_id = await self.config.guild(ctx.guild).giveaway_host_role()
-        
+
         if not host_role_id:
             return await ctx.send("The Giveaway Host role has not been set yet. Please use `setgiveawayhostrole`.")
-            
+
         # 2. Validate user has the role
         role = ctx.guild.get_role(host_role_id)
-        
+
         if role and role not in ctx.author.roles:
             return await ctx.send(f"You do not have permission to use this. Required role: {role.mention}")
-        
+
         async with ctx.typing():
             success, message = await self.send_gift_card(ctx, cardid, season, destination)
             if success:
                 await ctx.send(f"✅ {message}")
             else:
                 await ctx.send(f"❌ {message}")
-
 
 
 class GiveawayButtonView(discord.ui.View):
@@ -377,7 +394,6 @@ class GiveawayButtonView(discord.ui.View):
             item.disabled = True
         self.stop()
 
-        # Build custom card thumbnail URL
     def build_card_thumbnail_url(self, name: str, season: str, cardid: str) -> str:
         formatted_name = name.lower().replace(" ", "_")
         return f"https://www.nationstates.net/images/cards/s{season}/uploads/{formatted_name}__{cardid}"
@@ -389,17 +405,12 @@ class GiveawayButtonView(discord.ui.View):
             url=self.card_link,
             color=discord.Color.gold()
         )
-        embed.set_thumbnail(url=f"https://www.nationstates.net/images/flags/{self.card_data['flag']}")
         eligible_role = self.role.mention if self.role else "Everyone"
         embed.add_field(name="Market Value", value=f"{self.card_data['market_value']}", inline=True)
         embed.add_field(name="Eligible Role", value=eligible_role, inline=True)
         embed.add_field(name="Ends", value=f"<t:{int(self.end_time.timestamp())}:R>", inline=False)
         embed.add_field(name="Entrants", value=str(len(self.entrants)), inline=False)
         embed.set_footer(text="Click the button to enter!")
-        # Inside your embed-building logic:
         thumbnail_url = self.build_card_thumbnail_url(self.card_data["name"], self.card_data["season"], self.card_data["cardid"])
         embed.set_thumbnail(url=thumbnail_url)
         return embed
-
-
-
