@@ -2,7 +2,7 @@ import discord
 from redbot.core import commands, Config
 import aiohttp
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import random
 from discord.ext import tasks
 import asyncio
@@ -41,31 +41,33 @@ class GiveawayCog(commands.Cog):
         await ctx.send("An error occurred. Please reach out to <@207526562331885568> for help.")
 
     async def end_giveaway(self, message, view, end_time):
-        await discord.utils.sleep_until(end_time)
-        await view.disable_all_items()
-        await message.edit(view=view)
-        entrants = view.get_entrants()
-        if entrants:
-            winner = random.choice(entrants)
-            user_claims = await self.config.user(winner).wins()
-            user_claims.append({
-                "message_id": message.id,
-                "cardid": view.card_data["cardid"],
-                "season": view.card_data["season"],
-                "timestamp": int(datetime.utcnow().timestamp())
-            })
-            await self.config.user(winner).wins.set(user_claims)
-            prefix = await self.bot.get_prefix(message)
-            prefix = prefix[0] if isinstance(prefix, list) else prefix
-            await message.reply(
-                f"Giveaway ended! Congratulations {winner.mention}, you won the card giveaway! "
-                f"Use `{prefix}claimcards <destination>` to tell Gob where to send your card."
-            )
-        else:
-            await message.reply("Giveaway ended! No entrants.")
-
-        # Giveaway is resolved either way — drop the completed task reference.
-        self.giveaway_tasks.pop(message.id, None)
+        try:
+            await discord.utils.sleep_until(end_time)
+            await view.disable_all_items()
+            await message.edit(view=view)
+            entrants = view.get_entrants()
+            if entrants:
+                winner = random.choice(entrants)
+                user_claims = await self.config.user(winner).wins()
+                user_claims.append({
+                    "message_id": message.id,
+                    "cardid": view.card_data["cardid"],
+                    "season": view.card_data["season"],
+                    "timestamp": int(datetime.now(timezone.utc).timestamp())
+                })
+                await self.config.user(winner).wins.set(user_claims)
+                prefix = await self.bot.get_prefix(message)
+                prefix = prefix[0] if isinstance(prefix, list) else prefix
+                await message.reply(
+                    f"Giveaway ended! Congratulations {winner.mention}, you won the card giveaway! "
+                    f"Use `{prefix}claimcards <destination>` to tell Gob where to send your card."
+                )
+            else:
+                await message.reply("Giveaway ended! No entrants.")
+        except Exception as e:
+            print(f"Error in background giveaway task: {e}")
+        finally:
+            self.giveaway_tasks.pop(message.id, None)
 
     @commands.command()
     async def showgiveaways(self, ctx):
@@ -223,7 +225,6 @@ class GiveawayCog(commands.Cog):
         try:
             host_role_id = await self.config.guild(ctx.guild).giveaway_host_role()
 
-            # if a host role is set, require it
             if not host_role_id:
                 return await ctx.send("Please set a giveaway host role with setgiveawayhostrole")
             if host_role_id not in [r.id for r in ctx.author.roles]:
@@ -243,7 +244,8 @@ class GiveawayCog(commands.Cog):
             if not card_data:
                 return await ctx.send("Failed to fetch card info from NationStates API.")
 
-            end_time = datetime.utcnow() - timedelta(hours=5) + timedelta(days=length_in_days)
+            # Use timezone-aware UTC time and drop the arbitrary -5 hours offset
+            end_time = datetime.now(timezone.utc) + timedelta(days=length_in_days)
             channel = ctx.guild.get_channel(channel_id)
             role_id = role.id if role else None
 
@@ -263,6 +265,7 @@ class GiveawayCog(commands.Cog):
 
         except Exception as e:
             await self.log_error(ctx, str(e))
+            raise e  # Temporarily remove or keep this raise to see traceback errors in your console terminal!
 
     def parse_card_link(self, link):
         try:
