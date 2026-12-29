@@ -1,14 +1,1 @@
-{
-    "author": [
-        "9003"
-    ],
-    "install_msg": "A message you wish to display to users after they sucessfully install your cog.",
-    "name": "myCog",
-    "short": "A short description. Displayed in the `[p]cog list` command.",
-    "requirements": [
-        
-    ],
-    "description": "Full description of your cog. Displayed on the Red Portal and with `[p]cog info`",
-    "permissions": [],
-    "tags": []
-}
+{"author":["9003"],"description":"Run NationStates trading-card giveaways in Discord: hosts post a card with an Enter button, a winner is drawn when the timer ends, and the winner claims the card to their nation via the NationStates giftcard API. Setup: setnation, setpassword, setgiveawayhostrole and setgiveawaychannel2.","install_msg":"Thanks for installing GiveawayCog! Set it up with setnation, setpassword (DM the bot), setgiveawayhostrole and setgiveawaychannel2, then start a giveaway with startgiveaway2.","min_bot_version":"3.5.0","min_python_version":[3,9,0],"name":"GiveawayCog","permissions":[],"requirements":[],"short":"NationStates card giveaways with button entry and API claiming.","tags":["nationstates","giveaway","cards"],"type":"COG"}
